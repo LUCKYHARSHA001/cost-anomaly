@@ -304,3 +304,194 @@ print(json.dumps(result, allow_nan=False))
     )
     assert process.returncode == 0, process.stdout + process.stderr
     assert json.loads(process.stdout)["failure_label"] == "COMPUTE_RUNAWAY"
+
+
+@pytest.fixture(scope="module")
+def api_server():
+    """Exercise real Uvicorn HTTP without adding an HTTPX dependency."""
+    import socket
+    import time
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+
+    root = Path(__file__).resolve().parents[1]
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    listener.close()
+    artifacts = {p: p.read_bytes() for p in (root / "artifacts").iterdir() if p.is_file()}
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+
+    def call(route, payload=None, raw=None):
+        data = raw if raw is not None else (json.dumps(payload, allow_nan=False).encode() if payload is not None else None)
+        request = Request(f"http://127.0.0.1:{port}{route}", data=data, headers={"Content-Type": "application/json"})
+        try:
+            with urlopen(request, timeout=60) as response:
+                return response.status, response.read()
+        except HTTPError as exc:
+            return exc.code, exc.read()
+
+    with tempfile.TemporaryFile(mode="w+b") as log:
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", str(port)],
+            cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    break
+                try:
+                    if call("/openapi.json")[0] == 200:
+                        break
+                except (URLError, TimeoutError, ConnectionError):
+                    time.sleep(.1)
+            else:
+                pytest.fail("Uvicorn startup timed out")
+            if process.poll() is not None:
+                log.seek(0)
+                pytest.fail(log.read().decode(errors="replace"))
+            yield call
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+            assert all(p.read_bytes() == content for p, content in artifacts.items())
+
+
+def test_api_docs_and_openapi(api_server):
+    status, body = api_server("/docs")
+    assert status == 200 and b"swagger" in body.lower()
+    status, body = api_server("/openapi.json")
+    document = json.loads(body)
+    assert status == 200
+    assert set(document["paths"]) == {"/api/v1/detect", "/api/v1/attribute"}
+    assert {"DetectionRequest", "DetectionResponse", "AttributionRequest", "AttributionResponse"} <= set(document["components"]["schemas"])
+
+
+def detection_payload(rows):
+    return {"window_start": "2026-01-01T00:00:00Z", "window": [dict(zip(RAW_FEATURE_NAMES, row)) for row in rows.tolist()]}
+
+
+def test_api_detection_matches_saved_models(api_server, nominal_windows):
+    _, validation, windows, _ = nominal_windows
+    status, body = api_server("/api/v1/detect", detection_payload(validation[100:112]))
+    normal = json.loads(body)
+    assert status == 200, normal
+    assert normal["is_anomaly"] is False
+    assert normal["mse"] == pytest.approx(threshold.detect(windows[100])[1], rel=1e-5)
+    assert normal["last_sample_at"] == "2026-01-01T00:55:00Z"
+    injected = inject_cpu_spike(validation, 100)
+    status, body = api_server("/api/v1/detect", detection_payload(injected[100:112]))
+    spike = json.loads(body)
+    assert status == 200 and spike["is_anomaly"] is True
+    assert spike["artifact_version"] == normal["artifact_version"]
+
+
+@pytest.mark.parametrize("issue", ["length", "string", "bool", "extra", "negative", "naive"])
+def test_api_detection_rejects_invalid_json_contract(api_server, issue):
+    payload = detection_payload(generate_baseline(12))
+    if issue == "length": payload["window"].pop()
+    if issue == "string": payload["window"][0]["cpu_percent"] = "50"
+    if issue == "bool": payload["window"][0]["cpu_percent"] = True
+    if issue == "extra": payload["unexpected"] = 1
+    if issue == "negative": payload["window"][0]["network_out_mb"] = -1
+    if issue == "naive": payload["window_start"] = "2026-01-01T00:00:00"
+    status, body = api_server("/api/v1/detect", payload)
+    assert status == 422, body
+
+
+def test_api_malformed_nonfinite_and_large_body(api_server):
+    assert api_server("/api/v1/detect", raw=b"{")[0] == 422
+    payload = detection_payload(generate_baseline(12))
+    payload["window"][0]["cpu_percent"] = float("nan")
+    status, body = api_server("/api/v1/detect", raw=json.dumps(payload).encode())
+    assert status == 422 and b'"input"' not in body
+    assert api_server("/api/v1/detect", raw=b" " * (2 * 1024 * 1024 + 1))[0] == 413
+
+
+def test_api_short_attribution_example_and_cost_consistency(api_server):
+    from api.schemas import AttributionRequest
+    payload = json.loads(json.dumps(AttributionRequest.model_json_schema()["examples"][0]))
+    status, body = api_server("/api/v1/attribute", payload)
+    result = json.loads(body)
+    assert status == 200, result
+    assert result["causal"]["reason"] == "insufficient_treatment_control_data"
+    assert result["causal"]["causal_confidence"] is None
+    assert result["failure_label"] == "COMPUTE_RUNAWAY"
+    assert sum(result["class_probabilities"].values()) == pytest.approx(1., abs=1e-6)
+    payload["metric_deltas"]["burn_rate_delta"] = .5
+    assert api_server("/api/v1/attribute", payload)[0] == 422
+
+
+def test_api_real_dowhy_and_classifier(api_server):
+    import runpy
+    history = runpy.run_path(str(Path(__file__).with_name("test_causal.py")))
+    data, commits, coverage = history["make_history"]()
+    data["burn_rate_before"] /= 100
+    data["burn_rate_after"] /= 100
+    rows = data.to_dict(orient="records")
+    for row in rows:
+        row["window_start"] = row["window_start"].isoformat()
+        row["window_end"] = row["window_end"].isoformat()
+    payload = {
+        "metric_window": rows,
+        "recent_git_commits": [{"sha": c["sha"], "timestamp": c["timestamp"].isoformat()} for c in commits],
+        **{key: value.isoformat() for key, value in coverage.items()},
+        "metric_deltas": sample(cost=float(data.burn_rate_after.iloc[-1] - data.burn_rate_before.iloc[-1])),
+    }
+    status, body = api_server("/api/v1/attribute", payload)
+    result = json.loads(body)
+    assert status == 200, result
+    assert result["causal"]["attributed_commit"] == "a8f1b2c"
+    assert result["causal"]["status"] == "supported_candidate"
+    assert result["causal"]["refutation_passed"]
+    assert result["causal"]["ate"] == pytest.approx(.04, abs=.002)
+    assert result["failure_label"] in CLASS_LABELS
+
+
+def test_api_startup_loads_once_and_busy_slots():
+    import asyncio
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from api.main import create_app
+    from api.dependencies import load_resources
+    from api.schemas import DetectionRequest
+
+    async def exercise():
+        with patch("api.main.load_resources", wraps=load_resources) as loader:
+            app = create_app()
+            async with app.router.lifespan_context(app):
+                loader.assert_called_once()
+                handler = next(route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/v1/detect")
+                request = Request({"type": "http", "app": app})
+                payload = DetectionRequest.model_validate(detection_payload(generate_baseline(12)))
+                first = handler(payload, request)
+                assert handler(payload, request) == first
+                loader.assert_called_once()
+                app.state.resources.detection_slot.acquire()
+                try:
+                    with pytest.raises(HTTPException) as error: handler(payload, request)
+                    assert error.value.status_code == 503
+                finally:
+                    app.state.resources.detection_slot.release()
+            assert app.state.resources is None
+    asyncio.run(exercise())
+
+
+def test_api_startup_rejects_missing_and_mismatched_artifacts():
+    import joblib
+    from api.dependencies import ARTIFACTS, load_resources
+    with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory)
+        with pytest.raises(RuntimeError): load_resources(target)
+        for path in ARTIFACTS.iterdir():
+            if path.is_file(): (target / path.name).write_bytes(path.read_bytes())
+        bundle = joblib.load(target / "scaler.pkl")
+        bundle["model_sha256"] = "incorrect"
+        joblib.dump(bundle, target / "scaler.pkl")
+        with pytest.raises(RuntimeError, match="bindings"): load_resources(target)

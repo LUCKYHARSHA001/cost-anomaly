@@ -1,0 +1,151 @@
+"""Run: python -B -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+One artifact set per worker, CPU-only inference. Deploy behind authenticated
+TLS/rate-limiting infrastructure; no authentication is provided by this local
+service. Request-body limits and nonblocking work slots bound per-worker load.
+Synthetic model performance is not production accuracy. DoWhy is intentionally
+bounded to 2000 observations and 100 permutations for synchronous requests.
+"""
+
+from contextlib import asynccontextmanager
+from datetime import timedelta
+import logging
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+import numpy as np
+import pandas as pd
+import torch
+
+from api.dependencies import ARTIFACTS, load_resources
+from api.schemas import AttributionRequest, AttributionResponse, DetectionRequest, DetectionResponse
+from src.causal.attribution import AttributionError, attribute_commit
+from src.data.generator import FEATURE_NAMES
+
+
+LOGGER = logging.getLogger(__name__)
+MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+class BodyLimitMiddleware:
+    """Bound actual bytes, including chunked requests, before JSON parsing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > MAX_BODY_BYTES:
+                response = JSONResponse({"detail": "Request body exceeds 2 MiB."}, status_code=413)
+                await response(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+def create_app(artifact_dir=ARTIFACTS):
+    @asynccontextmanager
+    async def lifespan(application):
+        # Process-wide tuning belongs at startup, never per request.
+        previous_threads = torch.get_num_threads()
+        torch.set_num_threads(2)
+        try:
+            application.state.resources = load_resources(artifact_dir)
+            LOGGER.info("Loaded inference artifact set %s", application.state.resources.artifact_version)
+            yield
+        finally:
+            application.state.resources = None
+            torch.set_num_threads(previous_threads)
+
+    application = FastAPI(
+        title="Cloud Cost Anomaly Service", version="1.0.0", lifespan=lifespan,
+        description=("Synthetic-model service. Detection accepts raw five-minute metrics. "
+                     "Attribution estimates historical commit-exposure effects and separately "
+                     "classifies signatures; neither class scores nor p-values prove a root cause. "
+                     "The short attribution example intentionally abstains for insufficient history."),
+    )
+    application.add_middleware(BodyLimitMiddleware)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # Do not echo entire telemetry/commit payloads or nonfinite JSON inputs.
+        errors = [{"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]} for error in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
+
+    def resources(request):
+        value = getattr(request.app.state, "resources", None)
+        if value is None:
+            raise HTTPException(503, "Inference artifacts are not ready.")
+        return value
+
+    @application.post("/api/v1/detect", response_model=DetectionResponse)
+    def detect(payload: DetectionRequest, request: Request):
+        loaded = resources(request)
+        if not loaded.detection_slot.acquire(blocking=False):
+            raise HTTPException(503, "Detection worker is busy; retry later.", headers={"Retry-After": "1"})
+        try:
+            raw = np.array([[getattr(row, name) for name in FEATURE_NAMES] for row in payload.window], dtype=float)
+            scaled = loaded.scaler.transform(raw)
+            values = torch.tensor(scaled, dtype=torch.float32).unsqueeze(0)
+            with torch.inference_mode():
+                mse = float((values - loaded.model(values)).square().mean().item())
+            if not np.isfinite(mse):
+                raise RuntimeError("Nonfinite model reconstruction error.")
+            return DetectionResponse(
+                is_anomaly=mse > loaded.threshold, mse=mse, threshold=loaded.threshold,
+                window_start=payload.window_start,
+                last_sample_at=payload.window_start + timedelta(minutes=55),
+                artifact_version=loaded.artifact_version,
+            )
+        except Exception:
+            LOGGER.exception("Detection inference failed")
+            raise HTTPException(500, "Detection inference failed.") from None
+        finally:
+            loaded.detection_slot.release()
+
+    @application.post("/api/v1/attribute", response_model=AttributionResponse)
+    def attribute(payload: AttributionRequest, request: Request):
+        loaded = resources(request)
+        if not loaded.attribution_slot.acquire(blocking=False):
+            raise HTTPException(503, "Attribution worker is busy; retry later.", headers={"Retry-After": "1"})
+        try:
+            episodes = pd.DataFrame([episode.model_dump() for episode in payload.metric_window])
+            causal = attribute_commit(
+                episodes, [commit.model_dump() for commit in payload.recent_git_commits],
+                history_start=payload.history_start, history_end=payload.history_end,
+                num_simulations=100, random_state=42,
+            )
+            signature = loaded.classifier.predict(payload.metric_deltas.model_dump())
+            return AttributionResponse(causal=causal, **signature, artifact_version=loaded.artifact_version)
+        except AttributionError:
+            LOGGER.exception("Causal estimation failed")
+            raise HTTPException(500, "Causal estimation failed; no causal conclusion is available.") from None
+        except Exception:
+            LOGGER.exception("Attribution processing failed")
+            raise HTTPException(500, "Attribution processing failed.") from None
+        finally:
+            loaded.attribution_slot.release()
+
+    return application
+
+
+app = create_app()

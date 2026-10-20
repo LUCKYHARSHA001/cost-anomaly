@@ -1,0 +1,193 @@
+PHASE 6 - CURRENT STATUS AND REMAINING TASKS
+==========================================
+Status snapshot: 20 October 2026
+
+SUMMARY
+-------
+The core Phase 6 FastAPI implementation is complete and tested. The latest
+recorded unified test run passed 96 tests with exit code 0. It reported 408
+upstream DoWhy/pandas deprecation warnings, not test failures.
+
+The remaining work is manual acceptance, integration, operational hardening,
+and model validation. Passing these tests is not a production-readiness
+certification. This file is a checklist, not a record of completed deployment.
+
+1. ALREADY IMPLEMENTED - DO NOT REBUILD
+-------------------------------------
+[DONE] DetectionRequest, DetectionResponse, AttributionRequest, and
+       AttributionResponse schemas, including nested models.
+[DONE] Strict numeric/field validation, aware timestamps, and episode checks.
+[DONE] POST /api/v1/detect: raw metrics -> stored scaler -> autoencoder ->
+       reconstruction MSE -> saved IQR threshold.
+[DONE] POST /api/v1/attribute: DoWhy analysis plus XGBoost classification,
+       with causal evidence kept separate from class probabilities.
+[DONE] Lifespan loading of all inference artifacts once per application worker.
+       No fitting/training in the startup or request path.
+[DONE] Filled the previously empty scaler artifact with the exact deterministic
+       Phase 2 scaler, packaged with model/threshold hash bindings.
+[DONE] Startup rejection of missing or incompatible artifacts, feature-order
+       checks, finite-value checks, and artifact-version metadata in responses.
+[DONE] Request-body limit of 2 MiB and separate single-work-slot limits for
+       detection and attribution per worker. Busy workers return HTTP 503.
+[DONE] Sanitized validation/inference errors and Swagger example payloads.
+[DONE] Actual Uvicorn HTTP tests for /docs, /openapi.json, both endpoints,
+       validation errors, oversized bodies, and real DoWhy/classifier execution.
+[DONE] Tests for startup loading once, missing/mismatched artifacts, and busy
+       detection handling. The test server is stopped after the test run.
+
+2. FINISH LOCAL ACCEPTANCE
+-------------------------
+[TODO] Start the service explicitly for interactive use. No long-running server
+       was observed on port 8000 at the latest inspection.
+
+       Run these commands in PowerShell:
+
+       Set-Location 'c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml'
+       & 'c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\.venv\Scripts\python.exe' -B -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+[TODO] Open http://localhost:8000/docs in a browser and exercise both endpoints
+       using Try it out. Automated HTTP checks passed, but interactive browser
+       rendering and the user's manual workflow have not been verified.
+
+[TODO] Confirm the intended meaning of the attribution example:
+       - The short example returns a classification and an insufficient-history
+         causal abstention. This is correct, not a failure.
+       - A supported causal candidate requires sufficient independent historical
+         episodes, treated/control support, and complete scoped commit history.
+       - causal_confidence remains null; no individual-commit probability is
+         computed by this implementation.
+
+[TODO] Agree on sample payloads with the consuming team and document expected
+       responses for normal, anomalous, abstained, busy, and invalid requests.
+
+3. COMPLETE THE REAL PIPELINE HAND-OFF
+------------------------------------
+[TODO] Implement/agree on telemetry ingestion and baseline selection upstream.
+       Detection accepts exactly 12 raw readings, not pre-scaled tensors.
+       It assumes consecutive five-minute readings from window_start; individual
+       sample timestamps are not supplied or checked by the current schema.
+       Verify missing ticks, duplicates, order, and aggregation before calling it.
+
+[TODO] Provide a production raw-delta extraction adapter. The attribution
+       endpoint currently receives caller-supplied metric_deltas; it does not
+       derive them automatically from the detection request.
+
+       Exact classifier keys:
+       cpu_delta          : CPU percentage-point change
+       network_out_delta  : MB per five-minute tick change
+       disk_io_delta      : MB per five-minute tick change
+       burn_rate_delta    : synthetic cost units/hour change
+
+       Use comparable before/after observations in the same units. Do not pass
+       RobustScaler outputs or reconstruction errors as these metric deltas.
+       Burn-rate delta must be greater than 0.000001 and match the latest causal
+       episode's burn_rate_after minus burn_rate_before. Zero-cost changes are
+       intentionally rejected by this three-class positive-cost classifier.
+
+[TODO] Define routing from detection to attribution. The endpoints are separate;
+       /attribute does not verify a previous anomaly result. The caller must
+       decide when classification/attribution is appropriate.
+
+[TODO] Supply actual historical causal episodes, pre-treatment ALB request load,
+       and deployment timestamps scoped to the same workload. A Git author time
+       alone does not establish when code reached the monitored system.
+       The service accepts declared history coverage but cannot verify log
+       completeness or independent episodes from the payload alone.
+
+[TODO] Define workload/tenant identity and request/incident correlation for the
+       real integration. The current service does not enforce workload scoping
+       or automatically associate a detection response with attribution history.
+
+[TODO] Agree on downstream response semantics. Read failure_label and
+       class_probabilities separately from causal.status, causal.reason, and
+       causal.attributed_commit. A signature is not a verified root cause.
+       Preserve abstentions, outside_training_range, and the calibration flag.
+
+4. REQUIRED BEFORE EXPOSING THE SERVICE TO UNTRUSTED CLIENTS
+---------------------------------------------------------
+[TODO] Authentication, authorization, and tenant/workload isolation. These are
+       not implemented. Do not expose the service publicly without protection.
+[TODO] TLS and gateway/proxy rate limiting, connection limits, request-read
+       deadlines, and request-size enforcement. App byte limits and work slots
+       are useful but do not provide complete denial-of-service protection.
+[TODO] Establish request latency budgets and timeout/cancellation behavior for
+       DoWhy. Work is bounded to 2000 episodes and 100 permutations, but there is
+       no hard execution deadline. Client disconnects do not necessarily stop
+       synchronous analysis. Consider isolated background jobs if necessary.
+[TODO] Add liveness/readiness monitoring suitable for the deployment platform.
+       Startup failure is enforced, but dedicated health endpoints are absent.
+[TODO] Configure structured logs, request IDs, metrics, alerting, and retention.
+       Monitor errors, latency, busy responses, memory, drift, and abstentions.
+       Review whether exception logs can reveal sensitive telemetry or identifiers.
+[TODO] Choose worker/thread counts and test concurrent detection/attribution.
+       Each worker holds its own artifacts and has its own work-slot limits;
+       those limits are not global across workers or replicas.
+[TODO] Configure browser origins only if a separate dashboard needs CORS. Do not
+       enable unrestricted origins as a substitute for authentication.
+[TODO] Decide whether Swagger/OpenAPI should be exposed in the deployed setting.
+       Default Swagger assets require browser access to an external CDN.
+
+5. ARTIFACT AND RELEASE LIFECYCLE
+--------------------------------
+[TODO] Automate creation/versioning of a matched model, scaler, and threshold
+       bundle when retraining. The current bundle was reconstructed explicitly
+       for the existing deterministic model; the training notebook does not yet
+       regenerate that bundle automatically.
+
+       Changing model or threshold bytes invalidates the scaler's hash bindings
+       and intentionally blocks startup until the bundle is updated correctly.
+
+[TODO] Deploy artifacts immutably with trusted provenance and rollback support.
+       Current hashes detect mismatch; they are not signatures/authentication.
+       joblib/pickle artifacts must never come from untrusted uploads.
+[TODO] Pin and test a reproducible dependency environment. Resolve or explicitly
+       track upstream DoWhy/pandas deprecations rather than hiding all warnings.
+[TODO] Put the complete test suite in CI and add startup/artifact smoke checks
+       to the release process. Include rollback and interrupted-deployment tests.
+[TODO] Define process supervision and graceful shutdown/restart behavior in the
+       chosen deployment environment. No deployment platform was configured here.
+
+6. MODEL/DATA LIMITATIONS STILL APPLY
+-----------------------------------
+These are not missing FastAPI endpoints, but they block a claim of production
+model accuracy or reliable automatic root-cause alerting:
+
+[TODO] Evaluate anomaly detection on independent representative telemetry.
+       The current normal patterns repeat daily. Earlier sensitivity testing
+       flagged all 277 windows after modest synthetic jitter; false-alert risk
+       must be addressed before real alerting.
+[TODO] Validate causal assumptions, overlap, carryover effects, and serial
+       dependence on actual workload data. A passing placebo test is not proof
+       that a particular commit caused the incident.
+[TODO] Evaluate and calibrate classifier probabilities using labeled real data.
+       The model is trained on 300 synthetic vectors and has no NORMAL/UNKNOWN
+       class. Training-range flags are not comprehensive OOD detection.
+[TODO] Choose and validate abstention/OOD policies before automated triage.
+       A maximum-probability floor alone cannot reliably detect unfamiliar data.
+[TODO] Verify storage-like classifications using actual stored-volume/billing
+       evidence. Disk IO and increasing baseline cost do not prove accumulation.
+
+7. FINAL RELEASE CHECK
+---------------------
+[TODO] After changes, run the entire suite from the project root:
+
+       & 'c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\.venv\Scripts\python.exe' -B -m pytest -p no:cacheprovider --tb=long
+
+       Require exit code 0 with no skipped required checks. Keep failures and
+       relevant warnings visible. Latest recorded result: 96 passed, 408 warnings.
+
+[TODO] Verify a fresh-process startup with the release artifacts, exercise both
+       endpoints, validate authentication/proxy controls, and run representative
+       load/failure tests before approving deployment.
+
+FILES RELEVANT TO PHASE 6
+------------------------
+c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\api\schemas.py
+c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\api\dependencies.py
+c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\api\main.py
+c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\artifacts\scaler.pkl
+c:\Users\harsh\OneDrive\Documents\cost-anomaly\anomaly-detector-ml\tests\test_detection.py
+
+No implementation changes are made by this checklist. Complete only the items
+required by the intended deployment scope; do not confuse a local demo with a
+public, multi-tenant, production-alerting service.
