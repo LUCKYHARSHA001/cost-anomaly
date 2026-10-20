@@ -9,13 +9,17 @@ bounded to 2000 observations and 100 permutations for synchronous requests.
 
 from contextlib import asynccontextmanager
 from datetime import timedelta
+import json
 import logging
+from time import perf_counter
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import numpy as np
 import pandas as pd
+from starlette.types import ASGIApp, Receive, Scope, Send
 import torch
 
 from api.dependencies import ARTIFACTS, load_resources
@@ -26,6 +30,44 @@ from src.data.generator import FEATURE_NAMES
 
 LOGGER = logging.getLogger(__name__)
 MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+class RequestContextMiddleware:
+    """Attach a server-generated correlation ID and emit payload-free request logs."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = uuid4().hex
+        scope.setdefault("state", {})["request_id"] = request_id
+        started = perf_counter()
+        status_code = 500
+
+        async def send_with_request_id(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            LOGGER.info(json.dumps({
+                "event": "http_request",
+                "request_id": request_id,
+                "method": scope["method"],
+                "path": scope["path"],
+                "status_code": status_code,
+                "duration_ms": round((perf_counter() - started) * 1000, 3),
+            }, separators=(",", ":")))
 
 
 class BodyLimitMiddleware:
@@ -84,6 +126,17 @@ def create_app(artifact_dir=ARTIFACTS):
                      "The short attribution example intentionally abstains for insufficient history."),
     )
     application.add_middleware(BodyLimitMiddleware)
+    application.add_middleware(RequestContextMiddleware)
+
+    @application.get("/health/live", include_in_schema=False)
+    def liveness():
+        return {"status": "ok"}
+
+    @application.get("/health/ready", include_in_schema=False)
+    def readiness(request: Request):
+        if getattr(request.app.state, "resources", None) is None:
+            return JSONResponse({"status": "not_ready"}, status_code=503)
+        return {"status": "ready"}
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request, exc):

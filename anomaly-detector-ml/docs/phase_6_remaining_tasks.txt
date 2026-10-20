@@ -114,11 +114,14 @@ certification. This file is a checklist, not a record of completed deployment.
        DoWhy. Work is bounded to 2000 episodes and 100 permutations, but there is
        no hard execution deadline. Client disconnects do not necessarily stop
        synchronous analysis. Consider isolated background jobs if necessary.
-[TODO] Add liveness/readiness monitoring suitable for the deployment platform.
-       Startup failure is enforced, but dedicated health endpoints are absent.
-[TODO] Configure structured logs, request IDs, metrics, alerting, and retention.
-       Monitor errors, latency, busy responses, memory, drift, and abstentions.
-       Review whether exception logs can reveal sensitive telemetry or identifiers.
+[PARTIAL] Basic GET /health/live and GET /health/ready endpoints are implemented;
+          readiness returns 503 until inference artifacts are loaded. Configure
+          deployment-specific probe thresholds and restart behavior.
+[PARTIAL] HTTP requests now receive a server-generated X-Request-ID and emit
+          payload-free JSON access logs with method, path, status, and duration.
+          Still configure centralized log collection/retention, metrics,
+          alerting, and monitoring for busy responses, memory, drift, and
+          abstentions. Review exception logs and retention for sensitive data.
 [TODO] Choose worker/thread counts and test concurrent detection/attribution.
        Each worker holds its own artifacts and has its own work-slot limits;
        those limits are not global across workers or replicas.

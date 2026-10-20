@@ -323,14 +323,16 @@ def api_server():
     environment = os.environ.copy()
     environment.pop("PYTHONPATH", None)
 
-    def call(route, payload=None, raw=None):
+    def call(route, payload=None, raw=None, include_headers=False):
         data = raw if raw is not None else (json.dumps(payload, allow_nan=False).encode() if payload is not None else None)
         request = Request(f"http://127.0.0.1:{port}{route}", data=data, headers={"Content-Type": "application/json"})
         try:
             with urlopen(request, timeout=60) as response:
-                return response.status, response.read()
+                result = response.status, response.read()
+                return (*result, response.headers) if include_headers else result
         except HTTPError as exc:
-            return exc.code, exc.read()
+            result = exc.code, exc.read()
+            return (*result, exc.headers) if include_headers else result
 
     with tempfile.TemporaryFile(mode="w+b") as log:
         process = subprocess.Popen(
@@ -373,6 +375,56 @@ def test_api_docs_and_openapi(api_server):
     assert {"DetectionRequest", "DetectionResponse", "AttributionRequest", "AttributionResponse"} <= set(document["components"]["schemas"])
 
 
+def test_api_health_probes_and_request_id(api_server):
+    status, body, headers = api_server("/health/live", include_headers=True)
+    assert status == 200
+    assert json.loads(body) == {"status": "ok"}
+    assert len(headers["x-request-id"]) == 32
+
+    status, body, headers = api_server("/health/ready", include_headers=True)
+    assert status == 200
+    assert json.loads(body) == {"status": "ready"}
+    assert len(headers["x-request-id"]) == 32
+
+
+def test_api_readiness_fails_before_artifacts_are_loaded():
+    from starlette.requests import Request
+    from api.main import create_app
+
+    app = create_app()
+    readiness = next(route.endpoint for route in app.routes if getattr(route, "path", None) == "/health/ready")
+    response = readiness(Request({"type": "http", "app": app}))
+    assert response.status_code == 503
+
+
+def test_request_context_logs_json_without_payload(caplog):
+    import asyncio
+    import logging
+    from api.main import RequestContextMiddleware
+
+    async def downstream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 201, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    messages = []
+    scope = {"type": "http", "method": "POST", "path": "/sample", "state": {}}
+    middleware = RequestContextMiddleware(downstream)
+    async def send(message):
+        messages.append(message)
+
+    with caplog.at_level(logging.INFO, logger="api.main"):
+        asyncio.run(middleware(scope, lambda: None, send))
+
+    start = messages[0]
+    headers = dict(start["headers"])
+    event = next(json.loads(record.message) for record in caplog.records if record.name == "api.main")
+    assert event["event"] == "http_request"
+    assert event["request_id"] == headers[b"x-request-id"].decode("ascii")
+    assert event["method"] == "POST" and event["path"] == "/sample"
+    assert event["status_code"] == 201
+    assert "body" not in event
+
+
 def detection_payload(rows):
     return {"window_start": "2026-01-01T00:00:00Z", "window": [dict(zip(RAW_FEATURE_NAMES, row)) for row in rows.tolist()]}
 
@@ -411,7 +463,11 @@ def test_api_malformed_nonfinite_and_large_body(api_server):
     payload["window"][0]["cpu_percent"] = float("nan")
     status, body = api_server("/api/v1/detect", raw=json.dumps(payload).encode())
     assert status == 422 and b'"input"' not in body
-    assert api_server("/api/v1/detect", raw=b" " * (2 * 1024 * 1024 + 1))[0] == 413
+    status, _, headers = api_server(
+        "/api/v1/detect", raw=b" " * (2 * 1024 * 1024 + 1), include_headers=True,
+    )
+    assert status == 413
+    assert len(headers["x-request-id"]) == 32
 
 
 def test_api_short_attribution_example_and_cost_consistency(api_server):
