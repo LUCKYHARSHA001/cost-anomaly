@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 from dowhy import CausalModel
 
-from src.casual.dag_definition import CONFOUNDERS, OUTCOME, TREATMENT, build_causal_graph
+from src.causal.dag_definition import CONFOUNDERS, OUTCOME, TREATMENT, build_causal_graph
 
 
 LOGGER = logging.getLogger(__name__)

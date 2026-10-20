@@ -1,16 +1,24 @@
-"""Phase 5 regression tests; all generated test artifacts stay in OS temp."""
+"""Phases 2/3/5 and hand-off checks; generated test artifacts stay in OS temp."""
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 import xgboost as xgb
 
+from src.data.generator import FEATURE_NAMES as RAW_FEATURE_NAMES, generate_baseline, inject_cpu_spike
+from src.data.preprocessor import create_sliding_windows, prepare_training_data
+from src.models.autoencoder import LSTMAutoencoder
+from src.models import threshold
 from src.models.classifier import (
     AnomalyClassifier, CLASS_LABELS, DELTA_NAMES, FEATURE_NAMES, METADATA_KEY,
     classify_deltas, engineer_features, synthesize_training_data, train_classifier,
@@ -161,3 +169,138 @@ def test_invalid_model_probabilities_fail_closed(artifact):
     classifier = AnomalyClassifier(artifact[0])
     with patch.object(classifier._model, "predict_proba", return_value=np.array([[np.nan, 0., 1.]])):
         with pytest.raises(RuntimeError): classifier.predict(sample())
+
+
+@pytest.fixture(scope="module")
+def nominal_windows():
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    baseline = generate_baseline(2304)
+    training, scaler = prepare_training_data(baseline[:2016])
+    validation = baseline[2016:]
+    windows = create_sliding_windows(scaler.transform(validation))
+    try:
+        yield training, validation, windows, scaler
+    finally:
+        torch.set_num_threads(previous_threads)
+
+
+def test_saved_autoencoder_shapes_gradients_and_reconstruction(nominal_windows):
+    training, _, _, _ = nominal_windows
+    model = LSTMAutoencoder()
+    model.load_state_dict(torch.load(threshold.WEIGHTS_PATH, map_location="cpu", weights_only=True))
+    inputs = torch.tensor(training[:2], dtype=torch.float32)
+    assert model.encode(inputs).shape == (2, 32)
+    assert model(inputs).shape == (2, 12, 4)
+    assert model(inputs[:1]).shape == (1, 12, 4)
+    loss = (model(inputs) - inputs).square().mean()
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    assert threshold.reconstruction_errors(model, training).mean() < 1e-4
+    with pytest.raises(ValueError): model(torch.zeros(2, 11, 4))
+    with pytest.raises(ValueError): model.decode(torch.zeros(2, 31))
+
+
+def test_threshold_formula_and_mode_restoration(nominal_windows):
+    _, _, windows, _ = nominal_windows
+    model = threshold._load_model()
+    model.train()
+    errors = threshold.reconstruction_errors(model, windows, batch_size=17)
+    assert model.training
+    assert all(p.grad is None for p in model.parameters())
+    model.eval()
+    with torch.no_grad():
+        values = torch.tensor(windows, dtype=torch.float32)
+        manual = (values - model(values)).square().sum(dim=(1, 2)) / 48
+    np.testing.assert_allclose(errors, manual.numpy(), rtol=1e-4, atol=1e-9)
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "threshold.json"
+        statistics = threshold.calibrate_threshold(model, windows, output)
+        assert json.loads(output.read_text()) == statistics
+    q1, median, q3 = np.percentile(errors, [25, 50, 75])
+    assert statistics["median"] == pytest.approx(median, rel=1e-4)
+    assert statistics["iqr"] == pytest.approx(q3 - q1, rel=1e-4)
+    assert statistics["threshold"] == pytest.approx(median + 3 * (q3 - q1), rel=1e-4)
+    saved = json.loads(threshold.THRESHOLD_PATH.read_text())
+    assert saved["threshold"] == pytest.approx(statistics["threshold"], rel=1e-4)
+
+
+def test_saved_threshold_normal_spike_and_boundary(nominal_windows):
+    _, validation, windows, scaler = nominal_windows
+    paths = (threshold.THRESHOLD_PATH, threshold.WEIGHTS_PATH)
+    before = {path: path.read_bytes() for path in paths}
+    normal = threshold.detect(windows[100])
+    assert normal[0] is False
+    assert threshold.detect(windows[100:101]) == normal
+    injected = inject_cpu_spike(validation, 100)
+    spiked = create_sliding_windows(scaler.transform(injected))
+    assert threshold.detect(spiked[100])[0] is True
+    with patch.object(threshold, "reconstruction_errors", return_value=np.array([normal[2]])):
+        assert threshold.detect(windows[100])[0] is False
+    assert all(path.read_bytes() == before[path] for path in paths)
+
+
+@pytest.mark.parametrize("data", [np.zeros((2, 12, 4)), np.zeros((12, 3)), np.full((12, 4), np.nan)])
+def test_threshold_invalid_single_window(data):
+    with pytest.raises(ValueError): threshold.detect(data)
+
+
+def test_zero_iqr_calibration(nominal_windows):
+    with patch.object(threshold, "reconstruction_errors", return_value=np.full(20, .25)):
+        with patch.object(threshold.Path, "write_text"):
+            statistics = threshold.calibrate_threshold(threshold._load_model(), nominal_windows[2])
+    assert statistics["iqr"] == 0 and statistics["threshold"] == .25
+
+
+def test_raw_delta_mapping_into_saved_classifier(nominal_windows):
+    """Specify the adapter contract, without pretending preprocessing emits it.
+
+    Use equal-length raw, matched baseline/current aggregates for this controlled
+    injection test. A real incident still needs a defensible baseline selection.
+    Scaled model windows and MSE residuals are NOT classifier delta inputs.
+    """
+    _, validation, _, _ = nominal_windows
+    injected = inject_cpu_spike(validation, 100)
+    baseline_mean = validation[100:112].mean(axis=0)
+    incident_mean = injected[100:112].mean(axis=0)
+    mapping = {
+        "cpu_percent": "cpu_delta", "network_out_mb": "network_out_delta",
+        "disk_io_mb": "disk_io_delta", "burn_rate": "burn_rate_delta",
+    }
+    deltas = {mapping[name]: float(value) for name, value in zip(RAW_FEATURE_NAMES, incident_mean - baseline_mean)}
+    assert tuple(deltas) == DELTA_NAMES
+    result = AnomalyClassifier().predict(deltas)
+    assert result["failure_label"] == "COMPUTE_RUNAWAY"
+    assert set(result) == {
+        "failure_label", "class_probabilities", "outside_training_range",
+        "probabilities_calibrated", "model_scope",
+    }
+    assert set(result["class_probabilities"]) == set(CLASS_LABELS)
+    json.dumps(result, allow_nan=False)
+
+
+def test_saved_classifier_in_fresh_process_without_path_injection():
+    root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+    environment.pop("PYTHONSTARTUP", None)
+    code = """
+import json
+from src.models.classifier import AnomalyClassifier
+clf = AnomalyClassifier()
+result = clf.predict({'cpu_delta': 50., 'network_out_delta': 2., 'disk_io_delta': 0., 'burn_rate_delta': .055})
+assert result['failure_label'] == 'COMPUTE_RUNAWAY'
+try:
+    clf.predict({'cpu_delta': 0, 'network_out_delta': 0, 'disk_io_delta': 0, 'burn_rate_delta': 0})
+except ValueError:
+    pass
+else:
+    raise AssertionError('Zero-cost input must not be forced into a failure class')
+print(json.dumps(result, allow_nan=False))
+"""
+    process = subprocess.run(
+        [sys.executable, "-B", "-c", code], cwd=root, env=environment,
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert json.loads(process.stdout)["failure_label"] == "COMPUTE_RUNAWAY"

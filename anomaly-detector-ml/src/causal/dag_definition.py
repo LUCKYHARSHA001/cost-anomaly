@@ -1,6 +1,6 @@
 """Assumed backdoor DAG for recent-commit exposure and burn-rate change.
 
-The existing package is named ``casual``; it is intentionally not renamed.
+The package uses the canonical ``causal`` name for cause-and-effect analysis.
 ALB load must be measured before treatment, not downstream of the commit.
 Time of day is encoded cyclically to avoid a discontinuity at midnight.
 """

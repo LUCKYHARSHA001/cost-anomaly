@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.casual.attribution import AttributionError, _prepare, attribute_commit
-from src.casual.dag_definition import CONFOUNDERS, OUTCOME, TREATMENT, build_causal_graph, causal_graph_string
+from src.causal.attribution import AttributionError, _prepare, attribute_commit
+from src.causal.dag_definition import CONFOUNDERS, OUTCOME, TREATMENT, build_causal_graph, causal_graph_string
 
 
 def make_history(effect=4.0, n=401):
@@ -158,7 +158,7 @@ def mock_backend(p=.001, placebo_p=.5):
 
 def test_failed_refutation_never_attributes():
     data, commits, coverage = make_history()
-    with patch("src.casual.attribution.CausalModel", return_value=mock_backend(placebo_p=.01)):
+    with patch("src.causal.attribution.CausalModel", return_value=mock_backend(placebo_p=.01)):
         result = attribute_commit(data, commits, **coverage)
     assert result["reason"] == "placebo_refutation_failed"
     assert result["attributed_commit"] is None
@@ -167,14 +167,14 @@ def test_failed_refutation_never_attributes():
 def test_p_value_boundary_and_nonfinite_backend():
     data, commits, coverage = make_history()
     model = mock_backend(p=.05)
-    with patch("src.casual.attribution.CausalModel", return_value=model):
+    with patch("src.causal.attribution.CausalModel", return_value=model):
         assert attribute_commit(data, commits, **coverage)["reason"] == "no_significant_positive_effect"
     model.refute_estimate.assert_not_called()
-    with patch("src.casual.attribution.CausalModel", return_value=mock_backend(p=np.nan)):
+    with patch("src.causal.attribution.CausalModel", return_value=mock_backend(p=np.nan)):
         with pytest.raises(AttributionError): attribute_commit(data, commits, **coverage)
 
 
 def test_backend_failure_is_not_reported_as_no_effect():
     data, commits, coverage = make_history()
-    with patch("src.casual.attribution.CausalModel", side_effect=ValueError("backend failure")):
+    with patch("src.causal.attribution.CausalModel", side_effect=ValueError("backend failure")):
         with pytest.raises(AttributionError): attribute_commit(data, commits, **coverage)
