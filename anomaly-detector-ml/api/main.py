@@ -160,11 +160,20 @@ def create_app(artifact_dir=ARTIFACTS):
             scaled = loaded.scaler.transform(raw)
             values = torch.tensor(scaled, dtype=torch.float32).unsqueeze(0)
             with torch.inference_mode():
-                mse = float((values - loaded.model(values)).square().mean().item())
+                squared_errors = (values - loaded.model(values)).square()
+                feature_errors = squared_errors.mean(dim=1)[0].cpu().numpy()
+                mse = float(feature_errors.mean())
             if not np.isfinite(mse):
                 raise RuntimeError("Nonfinite model reconstruction error.")
             return DetectionResponse(
-                is_anomaly=mse > loaded.threshold, mse=mse, threshold=loaded.threshold,
+                is_anomaly=mse > loaded.threshold, mse=mse, reconstruction_mse=mse,
+                threshold=loaded.threshold,
+                feature_breakdown={
+                    "cpu_error": float(feature_errors[0]),
+                    "network_out_error": float(feature_errors[1]),
+                    "disk_io_error": float(feature_errors[2]),
+                    "burn_rate_error": float(feature_errors[3]),
+                },
                 window_start=payload.window_start,
                 last_sample_at=payload.window_start + timedelta(minutes=55),
                 artifact_version=loaded.artifact_version,
@@ -188,7 +197,15 @@ def create_app(artifact_dir=ARTIFACTS):
                 num_simulations=100, random_state=42,
             )
             signature = loaded.classifier.predict(payload.metric_deltas.model_dump())
-            return AttributionResponse(causal=causal, **signature, artifact_version=loaded.artifact_version)
+            category = "DATA_EGRESS_SURGE" if signature["failure_label"] == "DATA_EGRESS" else signature["failure_label"]
+            return AttributionResponse(
+                causal=causal,
+                attributed_commit=causal["attributed_commit"],
+                status=causal["status"],
+                category=category,
+                **signature,
+                artifact_version=loaded.artifact_version,
+            )
         except AttributionError:
             LOGGER.exception("Causal estimation failed")
             raise HTTPException(500, "Causal estimation failed; no causal conclusion is available.") from None

@@ -49,14 +49,32 @@ class DetectionRequest(APIModel):
     }]})
 
 
+class FeatureBreakdown(APIModel):
+    cpu_error: Nonnegative
+    network_out_error: Nonnegative
+    disk_io_error: Nonnegative
+    burn_rate_error: Nonnegative
+
+
 class DetectionResponse(APIModel):
     is_anomaly: bool
     mse: Annotated[Number, Field(ge=0)]
+    reconstruction_mse: Annotated[Number, Field(ge=0)]
     threshold: Annotated[Number, Field(ge=0)]
+    feature_breakdown: FeatureBreakdown
     window_start: Timestamp
     last_sample_at: Timestamp
     artifact_version: str
     model_scope: Literal["synthetic_nominal_reconstruction"] = "synthetic_nominal_reconstruction"
+
+    @model_validator(mode="after")
+    def reconstruction_errors(self):
+        breakdown_average = sum(self.feature_breakdown.model_dump().values()) / 4
+        if not math.isclose(self.mse, self.reconstruction_mse, rel_tol=1e-7, abs_tol=1e-12):
+            raise ValueError("mse and reconstruction_mse must match.")
+        if not math.isclose(self.reconstruction_mse, breakdown_average, rel_tol=1e-6, abs_tol=1e-10):
+            raise ValueError("Feature errors must average to reconstruction_mse.")
+        return self
 
 
 class MetricDeltas(APIModel):
@@ -144,6 +162,9 @@ class CausalEvidence(APIModel):
 
 class AttributionResponse(APIModel):
     causal: CausalEvidence
+    attributed_commit: str | None
+    status: Literal["not_attributed", "supported_candidate"]
+    category: Literal["COMPUTE_RUNAWAY", "DATA_EGRESS_SURGE", "STORAGE_ACCUMULATION"]
     failure_label: Category
     class_probabilities: dict[Category, Probability]
     outside_training_range: bool
@@ -156,4 +177,9 @@ class AttributionResponse(APIModel):
         expected = {"COMPUTE_RUNAWAY", "DATA_EGRESS", "STORAGE_ACCUMULATION"}
         if set(self.class_probabilities) != expected or not math.isclose(sum(self.class_probabilities.values()), 1., abs_tol=1e-6):
             raise ValueError("Expected three normalized class probabilities.")
+        if self.attributed_commit != self.causal.attributed_commit or self.status != self.causal.status:
+            raise ValueError("Top-level attribution fields must match causal evidence.")
+        expected_category = "DATA_EGRESS_SURGE" if self.failure_label == "DATA_EGRESS" else self.failure_label
+        if self.category != expected_category:
+            raise ValueError("category must match failure_label, including the legacy egress name.")
         return self

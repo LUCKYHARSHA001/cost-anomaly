@@ -436,11 +436,14 @@ def test_api_detection_matches_saved_models(api_server, nominal_windows):
     assert status == 200, normal
     assert normal["is_anomaly"] is False
     assert normal["mse"] == pytest.approx(threshold.detect(windows[100])[1], rel=1e-5)
+    assert normal["reconstruction_mse"] == pytest.approx(normal["mse"])
+    assert sum(normal["feature_breakdown"].values()) / 4 == pytest.approx(normal["reconstruction_mse"])
     assert normal["last_sample_at"] == "2026-01-01T00:55:00Z"
     injected = inject_cpu_spike(validation, 100)
     status, body = api_server("/api/v1/detect", detection_payload(injected[100:112]))
     spike = json.loads(body)
     assert status == 200 and spike["is_anomaly"] is True
+    assert spike["feature_breakdown"]["cpu_error"] == max(spike["feature_breakdown"].values())
     assert spike["artifact_version"] == normal["artifact_version"]
 
 
@@ -479,6 +482,15 @@ def test_api_short_attribution_example_and_cost_consistency(api_server):
     assert result["causal"]["reason"] == "insufficient_treatment_control_data"
     assert result["causal"]["causal_confidence"] is None
     assert result["failure_label"] == "COMPUTE_RUNAWAY"
+    assert result["attributed_commit"] is None
+    assert result["status"] == result["causal"]["status"] == "not_attributed"
+    assert result["category"] == "COMPUTE_RUNAWAY"
+    payload["metric_deltas"] = sample(cpu=1., network=50., cost=.055)
+    status, body = api_server("/api/v1/attribute", payload)
+    egress = json.loads(body)
+    assert status == 200, egress
+    assert egress["failure_label"] == "DATA_EGRESS"
+    assert egress["category"] == "DATA_EGRESS_SURGE"
     assert sum(result["class_probabilities"].values()) == pytest.approx(1., abs=1e-6)
     payload["metric_deltas"]["burn_rate_delta"] = .5
     assert api_server("/api/v1/attribute", payload)[0] == 422
@@ -505,6 +517,8 @@ def test_api_real_dowhy_and_classifier(api_server):
     assert status == 200, result
     assert result["causal"]["attributed_commit"] == "a8f1b2c"
     assert result["causal"]["status"] == "supported_candidate"
+    assert result["attributed_commit"] == "a8f1b2c"
+    assert result["status"] == "supported_candidate"
     assert result["causal"]["refutation_passed"]
     assert result["causal"]["ate"] == pytest.approx(.04, abs=.002)
     assert result["failure_label"] in CLASS_LABELS

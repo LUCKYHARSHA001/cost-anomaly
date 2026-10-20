@@ -18,6 +18,13 @@ Use `POST /api/v1/detect` for a 12-reading raw telemetry window and
 and raw metric deltas. Attribution classification probabilities are not
 calibrated, and causal results may abstain.
 
+Detection responses include `reconstruction_mse` and a per-feature
+`feature_breakdown`; the older `mse` field remains as an identical compatibility
+field. Attribution responses expose `attributed_commit`, `status`, and
+`category` at the top level while retaining the detailed `causal` object and
+`failure_label`. For compatibility, the classifier's `failure_label` remains
+`DATA_EGRESS`; the API `category` uses the checklist name `DATA_EGRESS_SURGE`.
+
 ## Operational endpoints and request logs
 
 - `GET /health/live` reports whether the process is serving requests.
