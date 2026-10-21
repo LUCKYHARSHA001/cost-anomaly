@@ -1,0 +1,160 @@
+PRODUCTION READINESS CHECKLIST
+==============================
+
+Purpose
+-------
+Use this checklist before deploying the Cloud Cost Anomaly Service to production.
+The current model and training data are synthetic. The service is a demonstration
+and is NOT production-ready for real decisions until the items below are completed
+and signed off. A passing health check, test suite, or deployment build does not
+prove model accuracy or production readiness.
+
+1. Validate the model for the intended use
+------------------------------------------
+[ ] Define the exact workload, users, decisions, and consequences of false
+    positives and false negatives. Do not use results for high-impact decisions
+    without appropriate human review.
+[ ] Obtain representative, authorized, production-like data across workloads,
+    seasons, deployments, normal conditions, and known incidents. Confirm data
+    quality, units, sampling cadence, missing-value handling, and feature order.
+[ ] Replace synthetic training/validation data with a governed training process.
+    Keep training and evaluation data separated by time and workload to avoid
+    leakage; evaluate on a genuinely held-out period and, where appropriate,
+    workloads not seen during training.
+[ ] Measure detection precision, recall, false-alert rate, missed incidents,
+    calibration, and performance by workload/segment. Establish documented
+    acceptance thresholds with service owners before launch.
+[ ] Validate threshold selection against operational alert budgets and incident
+    severity. Test drift and seasonality; establish when and how retraining and
+    recalibration are approved.
+[ ] Independently validate the attribution and classifier outputs. Their
+    probabilities are not calibrated and causal outputs may abstain; do not
+    present a statistical association as proven root cause.
+[ ] Document intended use, known limitations, evaluation results, model owner,
+    approval date, and criteria for rollback or retirement.
+
+2. Build and protect model artifacts
+------------------------------------
+[ ] Generate the model, scaler, threshold, and classifier as one reproducible,
+    versioned artifact bundle from the approved training pipeline.
+[ ] Record dataset lineage, code revision, dependency versions, training
+    configuration, evaluation report, and artifact hashes for every release.
+[ ] Store artifacts in access-controlled, durable storage. Promote immutable
+    versions through test/staging/production; never replace files in place.
+[ ] The current SHA-256 bindings detect mismatched files but do not prove who
+    produced them. Add trusted provenance/signatures and verify them before load.
+[ ] Only load deployment-controlled artifacts. The scaler uses joblib/pickle,
+    which can execute code when deserialized; never accept artifacts from users
+    or other untrusted sources.
+[ ] Test startup and rollback with the exact production artifact bundle, CPU
+    architecture, and runtime dependencies.
+
+3. Secure the service and its network boundary
+----------------------------------------------
+[ ] Put the service behind authenticated TLS ingress. The application does not
+    implement authentication, authorization, tenant isolation, or TLS.
+[ ] Define identity, least-privilege access, workload/tenant scoping, secret
+    storage/rotation, and administrative access procedures.
+[ ] Configure ingress and network policies: restrict reachable networks and
+    egress, enforce request and connection limits, and apply per-client/global
+    rate limits. Current body and concurrency limits are per worker, not global.
+[ ] Set proxy, load-balancer, and application timeouts, including a hard
+    execution deadline for attribution. The current attribution work is bounded
+    to 2,000 observations and 100 permutations, but has no hard execution
+    deadline.
+[ ] Decide whether to expose Swagger/OpenAPI docs in production; disable or
+    restrict browser-accessible documentation if it is not needed.
+[ ] Review CORS, forwarded-header/proxy trust, error responses, and security
+    headers for the actual deployment topology. Do not trust client-supplied
+    identity or forwarding headers without a trusted proxy configuration.
+[ ] Threat-model the API and run dependency, container, and application security
+    reviews; fix high-risk findings before public or sensitive deployment.
+
+4. Package, deploy, and operate reliably
+----------------------------------------
+[ ] Pin and lock all runtime dependencies to reviewed versions; separate
+    development/test dependencies from production dependencies.
+[ ] Build a minimal, reproducible, non-root container or equivalent package.
+    Scan its OS and Python dependencies, publish an SBOM, and sign/attest images.
+[ ] Use separate environments and credentials for development, staging, and
+    production. Keep secrets out of source control, images, logs, and artifacts.
+[ ] Configure resource requests/limits, worker count, CPU/memory sizing, and
+    autoscaling from load tests. Each worker loads its own artifacts and has its
+    own inference slots; multiplying workers changes total capacity and resource
+    use.
+[ ] Run behind a process supervisor/orchestrator with restart policy, graceful
+    shutdown, startup/liveness/readiness probes, and a documented deployment
+    strategy. Readiness only confirms artifacts loaded; it does not test model
+    quality or perform a canary inference.
+[ ] Load-test detection and attribution with realistic traffic, payload sizes,
+    concurrency, and worst-case history. Verify latency/error SLOs, saturation,
+    overload responses, and behavior during dependency or artifact failures.
+[ ] Set up backups/retention for artifacts and configuration, disaster recovery,
+    tested restore procedures, and a rollback to the last approved release.
+
+5. Monitor, govern, and respond
+-------------------------------
+[ ] Monitor availability, readiness, latency percentiles, error rates, queue/
+    concurrency saturation, CPU/memory, restarts, and artifact version. Alert on
+    actionable thresholds and assign an on-call owner.
+[ ] Monitor prediction volume, anomaly rate, data quality, feature distributions,
+    drift, delayed/missing telemetry, and reviewed model outcomes. Health probes
+    do not provide these measures.
+[ ] Preserve privacy: define data classification, lawful purpose, retention and
+    deletion periods, access audit, and incident handling. Avoid logging request
+    bodies, credentials, or sensitive identifiers; current access logs omit
+    payloads but deployment infrastructure may log them separately.
+[ ] Define human review, feedback/correction, escalation, and user communication
+    for alerts, abstentions, false alarms, and model outages.
+[ ] Create an incident playbook for bad predictions, drift, data leaks, overload,
+    compromised artifacts, and failed deployments; include a kill switch and
+    rollback steps.
+[ ] Assign owners for model, data pipeline, API, security, and operations.
+    Schedule periodic evaluation, access review, dependency updates, and
+    re-approval when data, model, threshold, or intended use changes.
+
+6. Release gates
+----------------
+[ ] Unit, integration, API contract, startup-failure, and security tests pass on
+    the release candidate.
+[ ] Staging smoke tests and end-to-end tests pass using the exact promoted
+    artifact/image versions.
+[ ] Model evaluation meets the documented acceptance thresholds and has written
+    approval from the designated model/service owners.
+[ ] Security, privacy, load, recovery, monitoring, and rollback reviews are
+    complete, with no unresolved release-blocking findings.
+[ ] Production change is approved, observable, reversible, and has an on-call
+    contact and a post-deployment verification plan.
+
+Current repository assessment (21 October 2026)
+------------------------------------------------
+Status: NOT READY FOR PRODUCTION. Do not deploy for real-world decisions.
+
+Verified repository facts:
+* The model and training/evaluation data are synthetic. No authorized,
+  representative production telemetry, labeled incidents, acceptance
+  thresholds, or model-owner approval have been supplied.
+* The service does not implement authentication, authorization, tenant/workload
+  isolation, TLS, global rate limiting, or a hard attribution deadline.
+* Trusted artifact provenance/signatures, production dependency locks, an AWS
+  deployment configuration, and production monitoring/alerting are not present.
+* AWS is the intended platform, but the AWS runtime/ingress design and trusted
+  authentication boundary have not been selected.
+* Staging/production API documentation is disabled by `APP_ENV`; security
+  response headers are added by the application. This does not replace TLS,
+  authenticated ingress, or a deployment-specific security review.
+* `APP_ENV=production` fails application startup in this demonstration build.
+  Do not remove this guard until the synthetic model is replaced and the release
+  gates are genuinely complete.
+* The local test suite passed 101 tests on 21 October 2026. It emitted 408
+  upstream DoWhy/pandas deprecation warnings. This is implementation evidence
+  only and does not satisfy model evaluation or release approval.
+
+All unchecked release items remain open unless independently completed and
+signed off. Reassess this status after the intended workload, approved real
+data, AWS architecture, identity boundary, artifact provenance, and operational
+owners are established.
+
+Deployment decision: DO NOT deploy for production use until all applicable
+release gates are complete and the synthetic demonstration model has been
+replaced and validated for the intended real-world use.

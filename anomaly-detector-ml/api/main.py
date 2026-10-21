@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 import json
 import logging
+import os
 from time import perf_counter
 from uuid import uuid4
 
@@ -104,9 +105,53 @@ class BodyLimitMiddleware:
         await self.app(scope, replay, send)
 
 
-def create_app(artifact_dir=ARTIFACTS):
+class SecurityHeadersMiddleware:
+    def __init__(self, app, *, strict_content_security_policy=False):
+        self.app = app
+        self.strict_content_security_policy = strict_content_security_policy
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {name.lower() for name, _ in headers}
+                additions = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"cache-control", b"no-store"),
+                ]
+                if self.strict_content_security_policy:
+                    additions.append((
+                        b"content-security-policy",
+                        b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                    ))
+                headers.extend((name, value) for name, value in additions if name not in existing)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+def create_app(artifact_dir=ARTIFACTS, *, app_env=None):
+    environment = os.environ.get("APP_ENV", "development") if app_env is None else app_env
+    environment = environment.strip().lower()
+    if environment not in {"development", "test", "staging", "production"}:
+        raise ValueError("APP_ENV must be development, test, staging, or production.")
+    expose_docs = environment in {"development", "test"}
+
     @asynccontextmanager
     async def lifespan(application):
+        if environment == "production":
+            raise RuntimeError(
+                "Production startup is disabled for this demonstration build. "
+                "Replace and evaluate the synthetic model, verify signed artifact "
+                "provenance, and complete the production release gates before enabling it."
+            )
         # Process-wide tuning belongs at startup, never per request.
         previous_threads = torch.get_num_threads()
         torch.set_num_threads(2)
@@ -120,6 +165,9 @@ def create_app(artifact_dir=ARTIFACTS):
 
     application = FastAPI(
         title="Cloud Cost Anomaly Service", version="1.0.0", lifespan=lifespan,
+        docs_url="/docs" if expose_docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if expose_docs else None,
         description=("Synthetic-model service. Detection accepts raw five-minute metrics. "
                      "Attribution estimates historical commit-exposure effects and separately "
                      "classifies signatures; neither class scores nor p-values prove a root cause. "
@@ -127,6 +175,10 @@ def create_app(artifact_dir=ARTIFACTS):
     )
     application.add_middleware(BodyLimitMiddleware)
     application.add_middleware(RequestContextMiddleware)
+    application.add_middleware(
+        SecurityHeadersMiddleware,
+        strict_content_security_policy=environment in {"staging", "production"},
+    )
 
     @application.get("/health/live", include_in_schema=False)
     def liveness():

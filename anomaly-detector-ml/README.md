@@ -27,6 +27,12 @@ field. Attribution responses expose `attributed_commit`, `status`, and
 
 ## Operational endpoints and request logs
 
+- Set `APP_ENV=development` or `APP_ENV=test` for local interactive API docs.
+  In `staging` and `production`, Swagger, ReDoc, and OpenAPI routes are disabled.
+  All HTTP responses include `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`, and `Cache-Control: no-store`; staging and production also
+  receive a restrictive Content Security Policy. TLS termination and HSTS remain
+  the responsibility of the trusted ingress.
 - `GET /health/live` reports whether the process is serving requests.
 - `GET /health/ready` reports readiness only after the inference artifacts have
   loaded successfully; it returns HTTP 503 otherwise.
@@ -43,5 +49,19 @@ causal analysis. Do not expose it to untrusted clients directly. A deployment
 must provide authenticated TLS ingress, request/connection limits, rate
 limiting, timeouts, process supervision, monitoring, and workload scoping.
 Each worker has its own inference artifacts and work slots; limits are not
-global across workers or replicas. Swagger UI is enabled by default and uses
-browser-accessible Swagger assets.
+global across workers or replicas. API documentation is enabled by default only
+in development/test and uses browser-accessible Swagger assets there.
+
+## Production release status
+
+The current repository is **not approved for production use**. Its models and
+training/evaluation data are synthetic, and the project has no authorized
+representative telemetry or labeled incident evaluation. Passing tests and
+readiness probes do not establish model quality. The service also has no
+authenticated ingress, deployment-specific AWS configuration, signed artifact
+provenance, global traffic controls, or operational monitoring configuration.
+Keep the release blocked until the production-readiness checklist is completed
+and signed off by the designated model, service, security, and operations owners.
+Setting `APP_ENV=production` currently fails application startup by design; this
+guard must not be removed until the synthetic model is replaced and the release
+gates are genuinely complete.

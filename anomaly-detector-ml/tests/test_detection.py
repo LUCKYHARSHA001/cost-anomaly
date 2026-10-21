@@ -375,6 +375,62 @@ def test_api_docs_and_openapi(api_server):
     assert {"DetectionRequest", "DetectionResponse", "AttributionRequest", "AttributionResponse"} <= set(document["components"]["schemas"])
 
 
+def test_production_configuration_hides_docs_and_adds_security_headers():
+    import asyncio
+    from api.main import create_app
+
+    app = create_app(app_env="production")
+    assert app.docs_url is None
+    assert app.redoc_url is None
+    assert app.openapi_url is None
+
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(app({
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/health/live",
+        "raw_path": b"/health/live",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }, receive, send))
+
+    response_start = next(message for message in messages if message["type"] == "http.response.start")
+    headers = dict(response_start["headers"])
+    assert response_start["status"] == 200
+    assert headers[b"x-content-type-options"] == b"nosniff"
+    assert headers[b"x-frame-options"] == b"DENY"
+    assert headers[b"referrer-policy"] == b"no-referrer"
+    assert headers[b"cache-control"] == b"no-store"
+    assert headers[b"content-security-policy"] == b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+    async def start_production():
+        async with app.router.lifespan_context(app):
+            pytest.fail("Production startup unexpectedly succeeded.")
+
+    with pytest.raises(RuntimeError, match="Production startup is disabled"):
+        asyncio.run(start_production())
+
+
+def test_invalid_app_environment_is_rejected():
+    from api.main import create_app
+
+    with pytest.raises(ValueError, match="APP_ENV"):
+        create_app(app_env="prod")
+
+
 def test_api_health_probes_and_request_id(api_server):
     status, body, headers = api_server("/health/live", include_headers=True)
     assert status == 200
