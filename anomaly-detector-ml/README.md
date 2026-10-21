@@ -52,6 +52,15 @@ Each worker has its own inference artifacts and work slots; limits are not
 global across workers or replicas. API documentation is enabled by default only
 in development/test and uses browser-accessible Swagger assets there.
 
+## Restricted AWS staging/demo preparation
+
+An ECS Fargate staging/demo scaffold is in [`deploy/aws/`](deploy/aws/README.md).
+It uses the checked-in synthetic model and is not suitable for real alerts or
+production decisions. The task definition is a template: it does not create an
+AWS VPC, load balancer, authentication, or other infrastructure. Review the
+network and security prerequisites before running a task. Install test-only
+dependencies separately with `pip install -r requirements-dev.txt`.
+
 ## Production release status
 
 The current repository is **not approved for production use**. Its models and

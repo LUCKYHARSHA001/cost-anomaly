@@ -74,6 +74,15 @@ scope and ownership notes:
   established. The requester explicitly confirmed that the
   `APP_ENV=production` startup guard must remain until every applicable release
   gate is objectively complete and formally signed off.
+* Deployment preparation update: the requester selected an internal ECS Fargate
+  staging/demo preparation, not a live deployment. A non-root Dockerfile,
+  Docker ignore rules, runtime/development dependency split, and placeholder
+  ECS Fargate staging task definition/documentation have been added. They use
+  APP_ENV=staging and the synthetic checked-in artifacts. They do not provision
+  AWS resources or close any production gate. Docker, Terraform, and AWS CLI
+  were not available in the environment, so image build, task validation, and
+  AWS deployment were not performed. Keep staging private and access-restricted;
+  do not route real operational traffic to it.
 
 1. Define the use and governance
 -------------------------------
