@@ -53,8 +53,21 @@ def load_resources(artifact_dir=ARTIFACTS):
         raise RuntimeError("Scaler must be a versioned training-artifact bundle.")
     if bundle.get("feature_names") != list(FEATURE_NAMES) or bundle.get("window_size") != 12:
         raise RuntimeError("Scaler feature/window contract does not match.")
-    if bundle.get("model_sha256") != hashes["lstm_autoencoder.pt"] or bundle.get("threshold_sha256") != hashes["dynamic_threshold.json"]:
-        raise RuntimeError("Scaler/model/threshold bindings do not match; rebuild artifacts together.")
+    bindings = {
+        "model_sha256": "lstm_autoencoder.pt",
+        "threshold_sha256": "dynamic_threshold.json",
+    }
+    mismatches = [
+        f"{key}={bundle.get(key)!r}, {name}={hashes[name]}"
+        for key, name in bindings.items()
+        if bundle.get(key) != hashes[name]
+    ]
+    if mismatches:
+        details = "; ".join(mismatches)
+        raise RuntimeError(
+            f"Scaler/model/threshold bindings do not match ({details}); "
+            "rebuild artifacts together."
+        )
     scaler = bundle.get("scaler")
     if not isinstance(scaler, RobustScaler) or getattr(scaler, "n_features_in_", None) != 4:
         raise RuntimeError("Expected a fitted four-feature RobustScaler.")

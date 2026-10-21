@@ -620,4 +620,5 @@ def test_api_startup_rejects_missing_and_mismatched_artifacts():
         bundle = joblib.load(target / "scaler.pkl")
         bundle["model_sha256"] = "incorrect"
         joblib.dump(bundle, target / "scaler.pkl")
-        with pytest.raises(RuntimeError, match="bindings"): load_resources(target)
+        with pytest.raises(RuntimeError, match=r"model_sha256='incorrect'.*lstm_autoencoder\.pt="):
+            load_resources(target)
