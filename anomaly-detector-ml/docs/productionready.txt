@@ -18,6 +18,63 @@ The last verified local test run on 21 October 2026 passed 101 tests and reporte
 behavior only; it does not demonstrate model quality, deployment security, or
 production readiness.
 
+Progress record
+---------------
+Case 1 has been discussed with the requester but is NOT complete. Confirmed
+scope and ownership notes:
+* Intended product behavior: advisory decision support that presents ranked
+  evidence on a dashboard for engineers to investigate; no automated rollback,
+  rate limiting, remediation, or infrastructure modification.
+* On-call service owners and platform engineers manually review alerts before
+  action. High-impact operational changes remain outside the ML service.
+* Target workloads, AWS services/accounts, and workload segments have not been
+  selected; identify these from authorized telemetry sources before evaluation.
+* Operational owner aliases supplied: ml-core-lead, telemetry-ingestion-team,
+  and ml-engine-service-owner. Assignments for sre-platform-lead,
+  finops-product-owner, cloud-secops-lead, incident-response-tier1, and the
+  production-release-board are pending formal approval.
+* ml-core-lead and sre-platform-lead are expected to set model metrics, service
+  SLOs, and rollback criteria; finops-product-owner is expected to set incident
+  tolerances; the production-release-board is expected to govern evaluation
+  cadence and production change approvals. These roles are not yet fully
+  assigned or approved, and quantitative criteria have not been set.
+* The service remains blocked from production while it uses synthetic model
+  data. Advisory-only behavior does not waive the requirement for real-data
+  validation and release sign-off.
+* Case 2 (real-data/model validation) is BLOCKED: authorized production telemetry
+  and billing data, reviewed incident/normal labels, the data-access approver,
+  approved data specifications/privacy rules, held-out evaluation design,
+  quantitative acceptance thresholds, and sign-off authorities are not
+  available. No model accuracy, calibration, or alert-budget claim can be made.
+  Do not substitute synthetic test results for any of these requirements.
+* Case 3 (telemetry/integration) is BLOCKED: no approved ingestion or billing
+  platform, dashboard/API consumer, workload/tenant identity, incident
+  correlation system, or production telemetry contract has been selected.
+  Define and approve these with the workload, data, and consumer owners before
+  wiring production integrations.
+* Case 4 (AWS deployment/security) is BLOCKED: private VPC + API Gateway + ALB
+  is a proposal, not an approved architecture. Compute runtime, regions,
+  account/environment boundaries, network exposure, caller identity/authorization,
+  and owners/policies for TLS, egress, rate limits, timeouts, forwarded headers,
+  secrets, and audit logs remain undecided.
+* Case 5 (artifact/release lifecycle) is BLOCKED: there is no approved governed
+  training/release pipeline or owner, immutable artifact store/promotion flow,
+  signing/attestation/key owner, or pre-startup signature verification design.
+  Reviewed dependency locks, production dependency separation, container
+  scanning, SBOM generation, and image signing are also not established or
+  assigned. Existing local hashes do not authenticate their producer.
+* Case 6 (AWS operations/resilience) is BLOCKED: AWS operations/on-call and
+  production-change ownership are pending. Monitoring/alerting and drift
+  tracking, SLOs/capacity/load targets, backup/restore/rollback/kill switch,
+  incident playbooks, privacy rules, retention, and their approvers are not
+  established.
+* Case 7 (release gates/launch) is BLOCKED: CI and a staging AWS environment,
+  model/security/operations approvers, final release board, on-call contact,
+  and post-deployment verification/reversibility requirements are not
+  established. The requester explicitly confirmed that the
+  `APP_ENV=production` startup guard must remain until every applicable release
+  gate is objectively complete and formally signed off.
+
 1. Define the use and governance
 -------------------------------
 [ ] Name the model, data, API, security, and operations owners and the people
