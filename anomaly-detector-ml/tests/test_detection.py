@@ -137,6 +137,17 @@ def test_empty_corrupt_and_missing_artifact():
         with pytest.raises(ValueError): AnomalyClassifier(path)
 
 
+def test_json_artifact_hash_ignores_line_endings():
+    from api.dependencies import file_hash
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "threshold.json"
+        path.write_bytes(b'{"threshold": 1}\n')
+        lf_hash = file_hash(path)
+        path.write_bytes(b'{"threshold": 1}\r\n')
+        assert file_hash(path) == lf_hash
+
+
 @pytest.mark.parametrize("change", ["classes", "scales", "bounds", "missing_metadata", "features"])
 def test_tampered_metadata_rejected(artifact, change):
     model = xgb.XGBClassifier()

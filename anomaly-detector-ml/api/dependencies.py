@@ -25,7 +25,11 @@ ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts"
 
 
 def file_hash(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    path = Path(path)
+    content = path.read_bytes()
+    if path.suffix.lower() == ".json":
+        content = content.replace(b"\r\n", b"\n")
+    return hashlib.sha256(content).hexdigest()
 
 
 @dataclass
